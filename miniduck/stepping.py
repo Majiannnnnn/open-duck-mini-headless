@@ -4,13 +4,30 @@ from copy import deepcopy
 
 import numpy as np
 
+from miniduck.contract import read_json
+
 
 STEP_COMMAND = (1., 0., 0.)  # Binary mode flag, never interpreted as a velocity.
 VARIANTS = ("reward", "mapped", "residual")
 SCHEMA = "team7_in_place_v1"
+BALANCE = "team7_balance_v1"
+MAX_YAW_DEG = 15.
+MAX_ROOT_M = .08
+MAX_MIDFOOT_M = .05
 MIN_SUPPORT = .35
 MIN_HEIGHT = .001
 MIN_FRAMES = 3
+
+
+def review_task(root, baseline):
+    """Resolve only known tasks. Never use a file path supplied by an actor."""
+    names = {SCHEMA: "step.json", BALANCE: "step_balance.json"}
+    if baseline not in names:
+        raise ValueError(f"Unknown step task: {baseline!r}")
+    task = read_json(root / "configs" / names[baseline])
+    if task["baseline"] != baseline:
+        raise ValueError("Step task ID does not match the expected configuration")
+    return task
 
 
 def step_robot(robot, control):

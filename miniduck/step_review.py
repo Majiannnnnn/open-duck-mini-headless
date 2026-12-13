@@ -8,7 +8,7 @@ from pathlib import Path
 from miniduck.contract import read_json
 from miniduck.inference.export import export_actor
 from miniduck.inference.step_study import ROOT, save_csv, study
-from miniduck.stepping import step_robot
+from miniduck.stepping import review_task, step_robot
 
 
 def comparison(sources, location, *, video=False, extended=False):
@@ -42,7 +42,7 @@ def review(run, output, video=False, extended=False):
             progress["actual_new_actor_samples"] != cfg["ppo"]["num_timesteps"] or
             [item["step"] for item in checkpoints] != plan or not plan or plan[-1] != cfg["ppo"]["num_timesteps"]):
         raise ValueError("The run is incomplete or its saved checkpoints do not match the plan")
-    task = read_json(ROOT / "configs/step.json")
+    task = review_task(ROOT, cfg["baseline"])
     task["step_control"]["variant"] = cfg["task"]["step_control"]["variant"]
     task["servo_profile"] = read_json(ROOT / "configs/servo_team7.json")
     if cfg["smoke"]:

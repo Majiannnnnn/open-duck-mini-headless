@@ -17,12 +17,15 @@ from miniduck.inference.policy import load_policy_bundle
 from miniduck.inference.runtime import Runtime
 from miniduck.inference.servo_study import FRICTIONS, TILTS
 from miniduck.inference.simulate import _foot_contacts, _recording, _rollout, _sole_height, _sole_heights
-from miniduck.stepping import MIN_FRAMES, MIN_HEIGHT, MIN_SUPPORT, STEP_COMMAND, step_robot, swing_windows
+from miniduck.stepping import (
+    MAX_MIDFOOT_M, MAX_ROOT_M, MAX_YAW_DEG, MIN_FRAMES, MIN_HEIGHT, MIN_SUPPORT,
+    SCHEMA, STEP_COMMAND, review_task, step_robot, swing_windows,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 TICKS = 300
 SKIP = 10  # Discard the artificial starting tilt for event counting only.
-GATE = dict(max_yaw_deg=15., max_root_cm=8., max_midfoot_cm=5., events_per_side=3,
+GATE = dict(max_yaw_deg=MAX_YAW_DEG, max_root_cm=100*MAX_ROOT_M, max_midfoot_cm=100*MAX_MIDFOOT_M, events_per_side=3,
             alternations=5, last_event_s=5., min_height_mm=3., max_knee_limit_fraction=.1)
 LONG_GATE = {**GATE, "events_per_side": 7, "alternations": 12, "last_event_s": 11.}
 LONG_FRICTIONS = (.55, .68, .9, 1.)
@@ -143,12 +146,11 @@ def summarize(rows):
 def study(output, stem=None, *, video=False, extended=False):
     frictions, tilts, ticks, gate = ((LONG_FRICTIONS, LONG_TILTS, 2*TICKS, LONG_GATE)
                                      if extended else (FRICTIONS, TILTS, TICKS, GATE))
-    task = read_json(ROOT / "configs/step.json")
+    meta = read_json(stem.with_name(stem.name + ".json")) if stem is not None else {}
+    task = review_task(ROOT, meta.get("training_variant", SCHEMA))
     profile = read_json(ROOT / "configs/servo_team7.json")
     control = task["step_control"]
-    meta = {}
     if stem is not None:
-        meta = read_json(stem.with_name(stem.name + ".json"))
         if meta.get("training_servo_profile") != profile or not meta.get("step_control"):
             raise ValueError("Expected an exported Team7 in-place policy with the training servo profile")
         control["variant"] = meta["step_control"]["variant"]
