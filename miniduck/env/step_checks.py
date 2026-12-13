@@ -1,4 +1,4 @@
-"""Regression checks for in-place training and native replay. Run as a module."""
+"""Regression checks for fixed-cadence training and native replay. Run as a module."""
 
 import argparse
 from pathlib import Path
@@ -15,7 +15,8 @@ from miniduck.inference.step_study import events
 from miniduck.learning.train import add_training_arguments, resolve_plan
 from miniduck.learning.networks import make_network_factory, zero_residual_mean
 from miniduck.stepping import (
-    BALANCE, SCHEMA, STEP_COMMAND, VARIANTS, review_task, step_offset, step_robot, step_targets, swing_windows,
+    BALANCE, FORWARD, SCHEMA, STEP_COMMAND, VARIANTS, review_task, step_command, step_offset, step_robot,
+    step_targets, swing_windows, travel_xy,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -113,8 +114,30 @@ def check_initial_policy():
     print("PASS zero initial deterministic corrections, stochastic exploration enabled")
 
 
-def check_rollout():
-    cfg = read_json(ROOT/"configs/step.json")
+def check_forward():
+    parser = argparse.ArgumentParser()
+    add_training_arguments(parser)
+    plan, robot = resolve_plan(ROOT, parser.parse_args([
+        "--config", "configs/ppo_step_forward.json", "--output", "runs/plan",
+    ]))
+    assert plan["expected_checkpoint_steps"] == [737280, 1474560]
+    assert plan["baseline"] == robot["policy"]["source_schema"] == FORWARD
+    assert plan["task"]["step_control"] == review_task(ROOT, FORWARD)["step_control"]
+    np.testing.assert_allclose(travel_xy(np, .02, np.pi / 2, 6.), [0., .12], atol=1e-8)
+    speed = np.array([.02, 0, 0], np.float32)
+    inputs = (np.zeros(3), np.zeros(3), np.zeros(10), np.zeros(10), [1, 1], 0.)
+    original = step_robot(read_json(ROOT/"configs/robot.json"), review_task(ROOT, SCHEMA)["step_control"])
+    for rt, expected, wrong in ((Runtime(robot), speed, STEP_COMMAND), (Runtime(original), STEP_COMMAND, speed)):
+        assert rt.prepare(expected, *inputs).mode == 1
+        assert rt.prepare(np.zeros(3), *inputs).mode == 0
+        for invalid in (wrong, -speed, [0, .02, 0], [.04, 0, 0]):
+            with np.testing.assert_raises(ValueError):
+                rt.prepare(invalid, *inputs)
+    print("PASS fixed 0.02 m/s heading target and mutually exclusive command schemas")
+
+
+def check_rollout(baseline=SCHEMA):
+    cfg = review_task(ROOT, baseline)
     robot = step_robot(read_json(ROOT/"configs/robot.json"), cfg["step_control"])
     env = DuckEnv(ROOT, task_config=cfg)
     rt = Runtime(robot, start_phase=30)
@@ -128,7 +151,7 @@ def check_rollout():
         assert not bool(state.done)
         data = state.data
         yaw = np.asarray(data.site_xmat[env.scene.imu_site_id])
-        cmd = STEP_COMMAND if tick >= 50 else (0,0,0)
+        cmd = step_command(cfg["step_control"]) if tick >= 50 else (0,0,0)
         obs = rt.prepare(cmd, data.sensordata[env.scene.gyro_indices],
                          data.sensordata[env.scene.accelerometer_indices], data.qpos[env.indices.qpos_indices],
                          data.qvel[env.indices.qvel_indices], state.task.contact, np.arctan2(yaw[1,0],yaw[0,0]))
@@ -144,6 +167,12 @@ def check_rollout():
             assert float(state.reward)==0 and np.array_equal(sent.sent, rt.home)
         if tick >= 50:
             obs_mid = np.asarray(state.obs["privileged_state"][133:135])
+            if baseline == FORWARD:
+                heading = float(state.task.reference_heading)
+                mid = np.asarray(state.data.geom_xpos[env.scene.foot_geom_ids, :2]).mean(0)
+                delta = mid - np.asarray(state.task.midfoot_origin)
+                expected = np.dot(delta, [np.cos(heading), np.sin(heading)]) - .02 * .02 * (tick - 49)
+                np.testing.assert_allclose(obs_mid[0], expected, atol=1e-6)
             cost = float(state.metrics["reward_raw/midfoot_drift"])
             np.testing.assert_allclose(cost, min(float(obs_mid @ obs_mid)/.05**2, 4.), atol=1e-6)
         metrics.append([float(state.metrics["motion/"+name]) for name in
@@ -160,5 +189,7 @@ if __name__ == "__main__":
     check_scores()
     check_plans()
     check_balance()
+    check_forward()
     check_initial_policy()
     check_rollout()
+    check_rollout(FORWARD)

@@ -11,23 +11,23 @@ from miniduck.inference.step_study import ROOT, save_csv, study
 from miniduck.stepping import review_task, step_robot
 
 
-def comparison(sources, location, *, video=False, extended=False):
+def comparison(sources, location, *, baseline, video=False, extended=False):
     location.mkdir(parents=True, exist_ok=False)
     entries = []
-    baseline = None
+    reference_flags = None
     for step, stem in sources:
         dest = location / (f"{step:012d}" if step else "reference")
-        report = study(dest, stem, video=video and not extended, extended=extended)
+        report = study(dest, stem, video=video and not extended, extended=extended, baseline=baseline)
         if step and report["checkpoint"] != step:
             raise ValueError("Actor metadata does not match its checkpoint")
         stats = report["summary"]
         with (dest / "cases.csv").open(encoding="utf-8-sig") as stream:
             flags = {int(r["case"]) for r in csv.DictReader(stream) if r["passed"] == "True"}
-        if baseline is None:
-            baseline = flags
+        if reference_flags is None:
+            reference_flags = flags
         entries.append(dict(step=step, source=report["source"], smoke=report["smoke"],
                             cases=stats["cases"], falls=stats["falls"], repeated=stats["repeated"],
-                            passed=stats["passed"], gained=len(flags-baseline), lost=len(baseline-flags),
+                            passed=stats["passed"], gained=len(flags-reference_flags), lost=len(reference_flags-flags),
                             **stats["medians"]))
     save_csv(location / "comparison.csv", entries)
     (location / "comparison.json").write_text(json.dumps(entries, indent=2, allow_nan=False)+"\n")
@@ -50,7 +50,7 @@ def review(run, output, video=False, extended=False):
     robot = step_robot(read_json(ROOT / "configs/robot.json"), task["step_control"])
     contract = read_json(run / "policy_contract.json")
     if task != cfg["task"] or any(contract.get(k) != v for k,v in robot.items()):
-        raise ValueError("Use the matching in-place project and servo profile")
+        raise ValueError("Use the matching step task and servo profile")
     output.mkdir(parents=True, exist_ok=False)
     sources = [(0, None)]
     for item in checkpoints:
@@ -65,9 +65,9 @@ def review(run, output, video=False, extended=False):
             raise ValueError("Exported an unexpected training step")
         sources.append((step, stem))
         print(f"Verified {step:,} samples, ONNX max error {info['parity_max_abs_error']:.3g}", flush=True)
-    comparison(sources, output / "6s", video=video)
+    comparison(sources, output / "6s", baseline=cfg["baseline"], video=video)
     if extended:
-        comparison(sources, output / "12s", extended=True)
+        comparison(sources, output / "12s", baseline=cfg["baseline"], extended=True)
     print("Smoke check only." if cfg["smoke"] else "Pilot review complete.", output / "6s/comparison.csv")
 
 

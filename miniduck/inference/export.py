@@ -140,6 +140,12 @@ def _metadata(source, step, robot, contract, run_config, digest, samples, error,
     magnitudes = command["magnitude_range"]
     control = contract.action.get("step_control")
     coordinates = ("x", "y", "yaw")
+    if control and "forward_m_s" in control:
+        ranges = dict(zip(coordinates, magnitudes, strict=True))
+    elif control:
+        ranges = {"enable": [0, 1], "reserved": [0, 0]}
+    else:
+        ranges = {name: [-high, high] for name, (_, high) in zip(coordinates, magnitudes, strict=True)}
     return {
         "schema": robot["policy"]["source_schema"],
         "dt": clock.control_dt_s,
@@ -156,8 +162,7 @@ def _metadata(source, step, robot, contract, run_config, digest, samples, error,
         "phase_period_steps": clock.phase_period_steps,
         "heading_reference": contract.observations["heading_reference"],
         "observation_layout": {field.name: [field.start, field.stop] for field in contract.actor_fields},
-        "command_ranges": ({"enable": [0, 1], "reserved": [0, 0]} if control else
-                           {name: [-high, high] for name, (_, high) in zip(coordinates, magnitudes, strict=True)}),
+        "command_ranges": ranges,
         "step_control": control,
         "checkpoint": str(source),
         "checkpoint_step": step,

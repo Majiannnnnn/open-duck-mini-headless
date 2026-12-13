@@ -22,7 +22,7 @@ from miniduck.env.rewards import aggregate_reward, early_guidance, evaluate_rewa
 from miniduck.env.scene import foot_contacts_and_loads, load_scene, sole_heights
 from miniduck.env.servo import ServoProfile
 from miniduck.env.step_reward import STEP_METRICS, step_feedback
-from miniduck.stepping import STEP_COMMAND, step_offset, step_robot, step_targets
+from miniduck.stepping import step_command, step_offset, step_robot, step_targets, travel_xy, validate_step_task
 from miniduck.env.sensors import (
     SensorPerturbation, initial_imu_history, read_imu, sample_sensors, validate_sensor_config,
 )
@@ -88,9 +88,12 @@ class DuckEnv:
         robot = read_json(root / "configs/robot.json")
         self.config = read_json(root / "configs/task.json") if task_config is None else deepcopy(task_config)
         self.step_table = None
+        self.forward_speed = 0.
         if "step_control" in self.config:
             if curriculum is not False:
-                raise ValueError("In-place mode cannot use a directional curriculum")
+                raise ValueError("Fixed cadence cannot use a directional curriculum")
+            validate_step_task(self.config)
+            self.forward_speed = self.config["step_control"].get("forward_m_s", 0.)
             expected = read_json(root / "configs/servo_team7.json")
             if self.config.setdefault("servo_profile", expected) != expected:
                 raise ValueError("Unexpected servo profile for the in-place experiment")
@@ -196,13 +199,18 @@ class DuckEnv:
         cell = jnp.argmax(jnp.all(distances == distances.min(axis=0), axis=1))
         return self.reference_frames[cell, frame_idx]
 
+    def _travel(self, task, steps):
+        elapsed = jnp.maximum(0, steps - self.command_config["warmup_steps"]) * self.clock.control_dt_s
+        return travel_xy(jnp, self.forward_speed, task.reference_heading, elapsed)
+
     def _observe(self, data, task):
         if self.step_table is not None:
             midfoot = jnp.mean(data.geom_xpos[self.scene.foot_geom_ids, :2], axis=0)
             c, s = jnp.cos(task.reference_heading), jnp.sin(task.reference_heading)
             axes = jnp.array([[c, s], [-s, c]])
-            drift = jnp.concatenate((axes @ (data.qpos[:2] - task.command_origin_xy),
-                                     axes @ (midfoot - task.midfoot_origin)))
+            travel = self._travel(task, task.steps) if self.forward_speed else 0.
+            drift = jnp.concatenate((axes @ (data.qpos[:2] - task.command_origin_xy - travel),
+                                     axes @ (midfoot - task.midfoot_origin - travel)))
             frame = jnp.pad(jnp.where(self._active(task.command), drift, 0.), (0, 36))
         else:
             frame = self._reference_frame(task.command, task.phase)
@@ -253,8 +261,8 @@ class DuckEnv:
         command_scale = jnp.float32(1) if course is None else course.command_scale
         if self.step_table is not None:
             if command is not None:
-                raise ValueError("In-place episodes use a fixed enable signal. Omit the velocity command.")
-            first = second = jnp.asarray(STEP_COMMAND, dtype=jnp.float32)
+                raise ValueError("The task config already specifies the fixed command.")
+            first = second = jnp.asarray(step_command(self.config["step_control"]), dtype=jnp.float32)
             switch_tick = jnp.int32(self.episode_length + 1)
         elif command is None:
             first = self._sample_command(first_key) * command_scale
@@ -451,9 +459,11 @@ class DuckEnv:
             weight = jnp.sum(model.body_mass) * jnp.linalg.norm(model.opt.gravity)
         lift_run, last_side = task.lift_run, task.last_lift_side
         if self.step_table is not None:
+            travel = self._travel(task, task.steps + 1) if self.forward_speed else 0.
             terms, motion, lift_run, last_side = step_feedback(
                 task, active, reward_phase, self.clock.phase_period_steps, contact, loads, weight, height,
-                self.swing_height, data.qpos[:2], jnp.mean(feet_xy, axis=0), yaw, gravity, self.scene.home_gravity,
+                self.swing_height, data.qpos[:2] - travel, jnp.mean(feet_xy, axis=0) - travel,
+                yaw, gravity, self.scene.home_gravity,
                 data.sensordata[self.scene.gyro_indices], foot_speed, bounded, sent, self.joint_limits[:, 1], fallen,
                 use_margin="stability_margin" in self.reward_weights,
             )
