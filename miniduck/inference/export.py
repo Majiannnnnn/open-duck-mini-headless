@@ -71,6 +71,8 @@ def _onnx_bytes(contract, mean, std, weights, biases):
         "actor_mean": mean,
         "actor_std": std,
         "action_indices": np.arange(contract.action_size, dtype=np.int64),
+        "lower_bound": np.asarray(contract.action["clip"][0], dtype=np.float32),
+        "upper_bound": np.asarray(contract.action["clip"][1], dtype=np.float32),
     }
     nodes = [
         helper.make_node("Sub", ["observation", "actor_mean"], ["centered"]),
@@ -92,7 +94,10 @@ def _onnx_bytes(contract, mean, std, weights, biases):
 
     nodes.extend((
         helper.make_node("Gather", [previous, "action_indices"], ["action_mean"], axis=1),
-        helper.make_node("Tanh", ["action_mean"], ["action"]),
+        # CPU Tanh can overshoot 1 by one float32 ULP. Keep the strict runtime
+        # bounds check and the original Brax / NumPy parity tolerances.
+        helper.make_node("Tanh", ["action_mean"], ["squashed"]),
+        helper.make_node("Clip", ["squashed", "lower_bound", "upper_bound"], ["action"]),
     ))
     graph = helper.make_graph(
         nodes, "duck_v4_actor",
@@ -133,12 +138,14 @@ def _metadata(source, step, robot, contract, run_config, digest, samples, error,
     clock = contract.clock
     command = run_config["task"]["command"]
     magnitudes = command["magnitude_range"]
+    control = contract.action.get("step_control")
     coordinates = ("x", "y", "yaw")
     return {
         "schema": robot["policy"]["source_schema"],
         "dt": clock.control_dt_s,
         "action_clip": contract.action["clip"][1],
-        "action_scale": contract.action["scale_rad"],
+        "action_scale": (control["residual_rad"] if control and control["variant"] == "residual"
+                         else contract.action["scale_rad"]),
         "max_motor_velocity": contract.action["target_rate_rad_s"],
         "joint_order": list(contract.joint_order),
         "default_joint_positions": robot["default_joint_positions_rad"],
@@ -149,10 +156,14 @@ def _metadata(source, step, robot, contract, run_config, digest, samples, error,
         "phase_period_steps": clock.phase_period_steps,
         "heading_reference": contract.observations["heading_reference"],
         "observation_layout": {field.name: [field.start, field.stop] for field in contract.actor_fields},
-        "command_ranges": {name: [-high, high] for name, (_, high) in zip(coordinates, magnitudes, strict=True)},
+        "command_ranges": ({"enable": [0, 1], "reserved": [0, 0]} if control else
+                           {name: [-high, high] for name, (_, high) in zip(coordinates, magnitudes, strict=True)}),
+        "step_control": control,
         "checkpoint": str(source),
         "checkpoint_step": step,
         "training_variant": run_config["baseline"],
+        "training_servo_profile": run_config["task"].get("servo_profile"),
+        "training_smoke_test": run_config.get("smoke", False),
         "onnx_sha256": digest,
         "export_parity": {"samples": samples, "max_abs_error": error, "atol": _ABSOLUTE_TOLERANCE},
         "numpy_parity": {"samples": samples, "max_abs_error": numpy_error, "atol": _ABSOLUTE_TOLERANCE},

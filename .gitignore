@@ -1,5 +1,6 @@
 # Python virtual environments and caches
 .venv/
+.venv-gpu/
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -80,8 +80,15 @@ def load_contract(robot: dict) -> PolicyContract:
         raise ValueError("Unsupported robot configuration schema")
 
     clock = Clock(**robot["clock"])
-    if clock != Clock(0.02, 0.002, 10, 40, 0.8):
-        raise ValueError("The v1 protocol requires 0.02 s control, 0.002 s physics, and a 40-step phase")
+    from miniduck.stepping import SCHEMA, validate_control
+    step = robot["policy"]["action"].get("step_control")
+    if (step is not None) != (robot["policy"]["source_schema"] == SCHEMA):
+        raise ValueError("In-place control requires its own policy schema")
+    if step is not None:
+        validate_control(step)
+    period = 40 if step is None else step["period_steps"]
+    if clock != Clock(0.02, 0.002, 10, period, period * .02):
+        raise ValueError("Protocol and gait clock disagree")
 
     order = tuple(robot["joint_order"])
     expected = tuple(

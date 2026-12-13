@@ -6,16 +6,20 @@ import json
 from pathlib import Path
 
 from miniduck.contract import load_contract, read_json
+from miniduck.env.servo import ServoProfile
 from miniduck.learning.networks import validate_network
+from miniduck.stepping import VARIANTS, step_robot
 
 
 def add_training_arguments(parser: ArgumentParser) -> None:
     parser.add_argument("--output", type=Path, required=True, help="New run directory, for example runs/ppo-smoke")
-    parser.add_argument("--config", type=Path, default=Path("configs/ppo.json"), help="PPO configuration path")
+    parser.add_argument("--config", type=Path, default=Path("configs/ppo_step.json"), help="PPO configuration path")
+    parser.add_argument("--step-variant", choices=VARIANTS, help="Override the in-place experiment variant")
     parser.add_argument("--seed", type=int, help="Override the configuration seed")
+    parser.add_argument("--servo-profile", type=Path, help="Use internal servo target dynamics from JSON")
     parser.add_argument("--curriculum", nargs="?", const=Path("configs/curriculum.json"), type=Path,
                         help="Enable the default curriculum or specify its configuration path")
-    parser.add_argument("--smoke", action="store_true", help="Run a 160-transition PPO integration check")
+    parser.add_argument("--smoke", action="store_true", help="Run one small PPO batch")
     parser.add_argument("--plan", action="store_true", help="Print the resolved plan")
 
 
@@ -46,6 +50,8 @@ def _validate_sampling(ppo: dict, task: dict, phase_steps: int) -> tuple[int, in
     if trajectories % ppo["num_envs"]:
         raise ValueError("PPO minibatches must contain an integer number of parallel-environment rollouts")
     batch_transitions = trajectories * ppo["unroll_length"]
+    if "step_control" in task and batch_transitions // ppo["num_envs"] < warmup + phase_steps:
+        raise ValueError("Collect at least one active cycle after warmup before the first PPO update")
     intervals = max(ppo["num_evals"] - 1, 1)
     quantum = batch_transitions * intervals * max(resets, 1)
     if ppo["num_timesteps"] % quantum:
@@ -57,22 +63,42 @@ def resolve_plan(root: Path, args: Namespace) -> tuple[dict, dict]:
     root = root.resolve()
     config_path = (root / args.config).resolve()
     robot = read_json(root / "configs/robot.json")
-    task = read_json(root / "configs/task.json")
     settings = read_json(config_path)
+    task = read_json(root / settings.get("step_task", "configs/task.json"))
+    variant = getattr(args, "step_variant", None)
+    if "step_task" in settings:
+        if args.curriculum is not None:
+            raise ValueError("In-place training uses a fixed mode and no V4 curriculum")
+        if variant:
+            task["step_control"]["variant"] = variant
+        robot = step_robot(robot, task["step_control"])
+        task["servo_profile"] = read_json(root / "configs/servo_team7.json")
+        if args.servo_profile and read_json(root / args.servo_profile) != task["servo_profile"]:
+            raise ValueError("In-place training requires the Team7 servo profile")
+        ServoProfile(**task["servo_profile"])
+    elif variant:
+        raise ValueError("Use --step-variant with configs/ppo_step.json")
+    elif getattr(args, "servo_profile", None) is not None:
+        task["servo_profile"] = read_json(root / args.servo_profile)
+        ServoProfile(**task["servo_profile"])
     contract = load_contract(robot)
     ppo = dict(settings["ppo"])
     ppo.setdefault("bootstrap_on_timeout", False)
     if args.seed is not None:
         ppo["seed"] = args.seed
     if args.smoke:
+        minibatch = 4 if "step_control" in task else 2
+        samples = minibatch * 2 * contract.clock.phase_period_steps
+        length = 110 if "step_control" in task else 24
         ppo.update({
-            "num_envs": 4, "num_eval_envs": 2, "batch_size": 2, "num_minibatches": 2,
-            "num_updates_per_batch": 1, "num_timesteps": 160, "num_evals": 2, "num_resets_per_eval": 0,
-            "episode_length": 24, "log_training_metrics": True, "training_metrics_steps": 160,
+            "num_envs": 4, "num_eval_envs": 2, "batch_size": minibatch, "num_minibatches": 2,
+            "num_updates_per_batch": 1, "num_timesteps": samples, "num_evals": 2, "num_resets_per_eval": 0,
+            "episode_length": length, "log_training_metrics": True, "training_metrics_steps": samples,
             "max_devices_per_host": 1,
         })
-        task["episode_length"] = 24
-        task["command"]["warmup_steps"] = 4
+        task["episode_length"] = length
+        if "step_control" not in task:
+            task["command"]["warmup_steps"] = 4
 
     network = settings["network"]
     validate_network(network, contract)
@@ -92,6 +118,7 @@ def resolve_plan(root: Path, args: Namespace) -> tuple[dict, dict]:
         "baseline": task["baseline"],
         "smoke": args.smoke,
         "from_random_weights": True,
+        "zero_initial_residual_mean": task.get("step_control", {}).get("variant") == "residual",
         "ppo": ppo,
         "network": network,
         "task": task,
@@ -119,7 +146,7 @@ def run_training(root: Path, args: Namespace) -> None:
     from miniduck.env.env import DuckEnv
     from miniduck.learning.checkpoint import save_checkpoint, verify_checkpoint
     from miniduck.learning.metrics import RunLog
-    from miniduck.learning.networks import make_network_factory
+    from miniduck.learning.networks import make_network_factory, zero_residual_mean
     from miniduck.learning.wrappers import BraxDuckEnv, wrap_for_brax
 
     versions = {name: version(name) for name in ("brax", "jax", "mujoco-mjx", "flax", "optax", "orbax-checkpoint")}
@@ -136,6 +163,10 @@ def run_training(root: Path, args: Namespace) -> None:
     descriptor = brax_checkpoint.network_config(
         training_env.observation_size, training_env.action_size, ppo["normalize_observations"], factory,
     )
+    if plan["zero_initial_residual_mean"]:
+        factory = zero_residual_mean(
+            factory, len(plan["network"]["policy_hidden_layer_sizes"]), training_env.action_size,
+        )
     probe = {name: jnp.linspace(-0.3, 0.3, shape[0], dtype=jnp.float32)
              for name, shape in training_env.observation_size.items()}
     policy_contract = {

@@ -157,6 +157,8 @@ def main() -> None:
     export.add_argument("destination", type=Path, help="New ONNX output file")
     record = commands.add_parser("record", help="Run fixed-command native MuJoCo and record an MP4")
     record.add_argument("--policy", type=Path, required=True, help="ONNX file with its matching sidecars")
+    record.add_argument("--servo-profile", type=Path, help="Enable internal servo target dynamics")
+    record.add_argument("--start-phase", type=int, default=0)
     record.add_argument("--command", dest="policy_command", type=float, nargs=3, required=True,
                         metavar=("VX", "VY", "YAW_RATE"))
     record.add_argument("--duration", type=float, default=6.0, help="Seconds of fixed command after warmup")
@@ -185,6 +187,7 @@ def main() -> None:
             report = run_simulation(
                 ROOT, args.policy.with_suffix(""), command=args.policy_command, duration=args.duration,
                 video_path=args.video, report_path=args.report,
+                servo_profile=args.servo_profile, start_phase=args.start_phase,
             )
             print(json.dumps(report, indent=2, default=str))
         else:

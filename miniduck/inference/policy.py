@@ -90,13 +90,19 @@ def _float_array(value, shape: tuple[int, ...], label: str) -> Float32Array:
 
 
 def _validate_metadata(metadata: dict, robot: dict, contract: PolicyContract) -> None:
-    if {field.name: field.unit for field in contract.actor_fields} != _V4_ACTOR_UNITS:
-        raise ValueError("Robot actor units do not match the V4 source schema")
+    units = _V4_ACTOR_UNITS.copy()
+    control = contract.action.get("step_control")
+    if control:
+        units["command_xyz_yaw"] = "1"
+    if {field.name: field.unit for field in contract.actor_fields} != units:
+        raise ValueError("Robot actor units do not match the source schema")
     expected = {
         "schema": robot["policy"]["source_schema"],
+        "step_control": contract.action.get("step_control"),
         "dt": contract.clock.control_dt_s,
         "action_clip": contract.action["clip"][1],
-        "action_scale": contract.action["scale_rad"],
+        "action_scale": (control["residual_rad"] if control and control["variant"] == "residual"
+                         else contract.action["scale_rad"]),
         "max_motor_velocity": contract.action["target_rate_rad_s"],
         "joint_order": list(contract.joint_order),
         "default_joint_positions": robot["default_joint_positions_rad"],

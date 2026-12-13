@@ -20,6 +20,9 @@ from miniduck.env.randomize import (
 from miniduck.env.reference import load_reference
 from miniduck.env.rewards import aggregate_reward, early_guidance, evaluate_reward, swing_profile
 from miniduck.env.scene import foot_contacts_and_loads, load_scene, sole_heights
+from miniduck.env.servo import ServoProfile
+from miniduck.env.step_reward import STEP_METRICS, step_feedback
+from miniduck.stepping import STEP_COMMAND, step_offset, step_robot, step_targets
 from miniduck.env.sensors import (
     SensorPerturbation, initial_imu_history, read_imu, sample_sensors, validate_sensor_config,
 )
@@ -55,6 +58,10 @@ class Episode(NamedTuple):
     imu_history: jax.Array | None
     push_interval: jax.Array | None
     command_scale: jax.Array
+    servo_velocity: jax.Array | None = None
+    lift_run: jax.Array | None = None
+    last_lift_side: jax.Array | None = None
+    midfoot_origin: jax.Array | None = None
 
 
 class State(NamedTuple):
@@ -80,8 +87,19 @@ class DuckEnv:
         root = Path(project_root).resolve()
         robot = read_json(root / "configs/robot.json")
         self.config = read_json(root / "configs/task.json") if task_config is None else deepcopy(task_config)
+        self.step_table = None
+        if "step_control" in self.config:
+            if curriculum is not False:
+                raise ValueError("In-place mode cannot use a directional curriculum")
+            expected = read_json(root / "configs/servo_team7.json")
+            if self.config.setdefault("servo_profile", expected) != expected:
+                raise ValueError("Unexpected servo profile for the in-place experiment")
+            robot = step_robot(robot, self.config["step_control"])
+            self.step_table = jnp.asarray(step_targets(robot))
         self.contract = load_contract(robot)
         self.clock = self.contract.clock
+        profile = self.config.get("servo_profile")
+        self.servo = None if profile is None else ServoProfile(**profile)
         self.model, self.indices = load_model(root / robot["model"], robot)
         self.scene = load_scene(self.model, self.indices)
         self.mjx_model = mjx.put_model(self.model)
@@ -128,6 +146,9 @@ class DuckEnv:
         if self._guidance:
             self._metric_terms["early_guidance"] = self.curriculum["guidance"]["weight"]
 
+        if self.step_table is not None:
+            self._motion_names = STEP_METRICS
+            return
         ref_cfg = self.config["reference"]
         reference = load_reference(root / ref_cfg["path"], period_steps=self.clock.phase_period_steps)
         self.reference_commands = jnp.asarray(reference.commands)
@@ -176,8 +197,17 @@ class DuckEnv:
         return self.reference_frames[cell, frame_idx]
 
     def _observe(self, data, task):
+        if self.step_table is not None:
+            midfoot = jnp.mean(data.geom_xpos[self.scene.foot_geom_ids, :2], axis=0)
+            c, s = jnp.cos(task.reference_heading), jnp.sin(task.reference_heading)
+            axes = jnp.array([[c, s], [-s, c]])
+            drift = jnp.concatenate((axes @ (data.qpos[:2] - task.command_origin_xy),
+                                     axes @ (midfoot - task.midfoot_origin)))
+            frame = jnp.pad(jnp.where(self._active(task.command), drift, 0.), (0, 36))
+        else:
+            frame = self._reference_frame(task.command, task.phase)
         return observations(
-            data, task, self._reference_frame(task.command, task.phase),
+            data, task, frame,
             self.contract, self.indices, self.scene, self.home_joints, self.active_threshold,
         )
 
@@ -221,7 +251,12 @@ class DuckEnv:
         age = jnp.int32(curriculum_age)
         course = curriculum_at(age, self.curriculum) if self.curriculum is not None else None
         command_scale = jnp.float32(1) if course is None else course.command_scale
-        if command is None:
+        if self.step_table is not None:
+            if command is not None:
+                raise ValueError("In-place episodes use a fixed enable signal. Omit the velocity command.")
+            first = second = jnp.asarray(STEP_COMMAND, dtype=jnp.float32)
+            switch_tick = jnp.int32(self.episode_length + 1)
+        elif command is None:
             first = self._sample_command(first_key) * command_scale
             second = jnp.where(
                 jax.random.bernoulli(stop_key, self.command_config["stop_probability"]),
@@ -289,6 +324,10 @@ class DuckEnv:
             contact, jnp.zeros(2, dtype=jnp.float32),
             jnp.zeros((self.clock.phase_period_steps, 3), dtype=jnp.float32), jnp.int32(0),
             physical_sample, sensor_sample, imu_history, push_interval, command_scale,
+            jnp.zeros_like(self.home_joints) if self.servo is not None else None,
+            jnp.zeros(2, dtype=jnp.int32) if self.step_table is not None else None,
+            jnp.int32(0) if self.step_table is not None else None,
+            jnp.mean(data.geom_xpos[self.scene.foot_geom_ids, :2], axis=0) if self.step_table is not None else None,
         )
         zero = jnp.float32(0)
         metrics = {self._term_key(name): zero for name in self._metric_terms}
@@ -311,6 +350,19 @@ class DuckEnv:
         return jax.lax.fori_loop(
             0, self.clock.substeps, lambda _, current: mjx.step(model, current), data.replace(ctrl=ctrl),
         )
+
+    def _advance_servo(self, model, data, target, velocity):
+        ids = self.indices.actuator_ids
+
+        def substep(_, carry):
+            current, speed = carry
+            angle, speed = self.servo.advance(
+                jnp, current.ctrl[ids], speed, target, self.clock.physics_dt_s,
+            )
+            current = current.replace(ctrl=current.ctrl.at[ids].set(angle))
+            return mjx.step(model, current), speed
+
+        return jax.lax.fori_loop(0, self.clock.substeps, substep, (data, velocity))
 
     def _motion_metrics(self, task, phase, contact, height, velocity, yaw_rate, progress):
         active = self._active(task.command)
@@ -343,14 +395,18 @@ class DuckEnv:
         if action.shape != (self.contract.action_size,):
             raise ValueError(f"Expected {self.contract.action_size} action channels")
         valid_input = jnp.all(jnp.isfinite(action)) & self._physical_state_is_finite(state.data)
+        if self.servo is not None:
+            valid_input &= jnp.all(jnp.isfinite(task.servo_velocity)) & jnp.all(jnp.isfinite(state.data.ctrl))
         active = self._active(task.command)
         bounded = jnp.where(active & valid_input, jnp.clip(action, *self.contract.action["clip"]), 0)
         reward_phase = jnp.where(active, (task.phase + 1) % self.clock.phase_period_steps, 0)
         dt = self.clock.control_dt_s
         delay = task.sensor_sample.action_delay if task.sensor_sample is not None else self.delay_steps
+        offset = (self.contract.action["scale_rad"] * bounded if self.step_table is None else
+                  step_offset(jnp, self.step_table, task.phase, bounded, active & valid_input))
         sent, applied, queue = position_targets(
-            bounded, task.sent_target, task.target_queue, delay, self.home_joints, self.joint_limits,
-            scale=self.contract.action["scale_rad"], max_delta=self.contract.action["target_rate_rad_s"] * dt,
+            offset, task.sent_target, task.target_queue, delay, self.home_joints, self.joint_limits,
+            scale=1., max_delta=self.contract.action["target_rate_rad_s"] * dt,
         )
         course = curriculum_at(task.curriculum_age, self.curriculum) if self.curriculum is not None else None
         strength = 1.0 if course is None else course.physics_strength
@@ -364,10 +420,20 @@ class DuckEnv:
             )
             start_data = start_data.replace(qvel=start_data.qvel.at[:2].add(impulse))
             impulse_norm = jnp.linalg.norm(impulse)
-        data = jax.lax.cond(
-            valid_input, lambda _: self._advance(model, start_data, applied), lambda _: state.data, None,
-        )
+        next_servo_velocity = task.servo_velocity
+        if self.servo is None:
+            data = jax.lax.cond(
+                valid_input, lambda _: self._advance(model, start_data, applied), lambda _: state.data, None,
+            )
+        else:
+            data, next_servo_velocity = jax.lax.cond(
+                valid_input, lambda _: self._advance_servo(model, start_data, applied, task.servo_velocity),
+                lambda _: (state.data, task.servo_velocity), None,
+            )
+            applied = data.ctrl[self.indices.actuator_ids]
         finite = valid_input & self._physical_state_is_finite(data)
+        if self.servo is not None:
+            finite &= jnp.all(jnp.isfinite(next_servo_velocity)) & jnp.all(jnp.isfinite(applied))
         contact, loads = foot_contacts_and_loads(model, data, self.scene)
         height = sole_heights(model, data, self.scene)
         gravity = gravity_in_body(data, self.scene)
@@ -383,14 +449,24 @@ class DuckEnv:
         weight = self._weight
         if task.physical_sample is not None:
             weight = jnp.sum(model.body_mass) * jnp.linalg.norm(model.opt.gravity)
-        _, terms, velocity_window, velocity_count, progress = evaluate_reward(
-            task.command, task.reference_heading, task.command_origin_xy, data.qpos[:2], velocity, yaw, yaw_rate,
-            foot_speed, loads, contact, task.contact, height, reward_phase, gravity, self.scene.home_gravity,
-            data.sensordata[self.scene.gyro_indices], bounded, task.action_history[0], task.action_history[1],
-            data.qpos[self.indices.qpos_indices], data.qvel[self.indices.qvel_indices], self.home_joints,
-            data.actuator_force[self.indices.actuator_ids], fallen, weight, task.velocity_window,
-            task.velocity_count, dt, self.swing_height, self.reward_weights,
-        )
+        lift_run, last_side = task.lift_run, task.last_lift_side
+        if self.step_table is not None:
+            terms, motion, lift_run, last_side = step_feedback(
+                task, active, reward_phase, self.clock.phase_period_steps, contact, loads, weight, height,
+                self.swing_height, data.qpos[:2], jnp.mean(feet_xy, axis=0), yaw, gravity, self.scene.home_gravity,
+                data.sensordata[self.scene.gyro_indices], foot_speed, bounded, sent, self.joint_limits[:, 1], fallen,
+            )
+            velocity_window, velocity_count = task.velocity_window, task.velocity_count
+        else:
+            _, terms, velocity_window, velocity_count, progress = evaluate_reward(
+                task.command, task.reference_heading, task.command_origin_xy, data.qpos[:2], velocity, yaw, yaw_rate,
+                foot_speed, loads, contact, task.contact, height, reward_phase, gravity, self.scene.home_gravity,
+                data.sensordata[self.scene.gyro_indices], bounded, task.action_history[0], task.action_history[1],
+                data.qpos[self.indices.qpos_indices], data.qvel[self.indices.qvel_indices], self.home_joints,
+                data.actuator_force[self.indices.actuator_ids], fallen, weight, task.velocity_window,
+                task.velocity_count, dt, self.swing_height, self.reward_weights,
+            )
+            motion = self._motion_metrics(task, reward_phase, contact, height, velocity, yaw_rate, progress)
         weights = self.reward_weights
         if course is not None:
             weights = dict(self.reward_weights)
@@ -413,7 +489,6 @@ class DuckEnv:
         metrics.update({f"reward_raw/{name}": value for name, value in raw.items()})
         metrics.update({f"reward_contribution/{name}": value for name, value in contributions.items()})
         metrics.update(self._course_metrics(course, task, jnp.where(finite, impulse_norm, 0.0)))
-        motion = self._motion_metrics(task, reward_phase, contact, height, velocity, yaw_rate, progress)
         metrics.update({name: jnp.where(finite, value, 0) for name, value in motion.items()})
         metrics.update({"episode/return": state.metrics["episode/return"] + reward, "episode/steps": steps.astype(jnp.float32)})
 
@@ -437,6 +512,10 @@ class DuckEnv:
             command_origin_xy=jnp.where(mode_changed, data.qpos[:2], task.command_origin_xy),
             action_history=jnp.where(active != next_active, jnp.zeros_like(history), history),
             sent_target=sent, applied_target=applied, target_queue=queue,
+            servo_velocity=next_servo_velocity,
+            lift_run=lift_run, last_lift_side=last_side,
+            midfoot_origin=(None if self.step_table is None else
+                            jnp.where(mode_changed, jnp.mean(feet_xy, axis=0), task.midfoot_origin)),
             contact=contact, feet_air_time=jnp.where(contact, 0, task.feet_air_time + dt),
             velocity_window=jnp.where(command_changed, jnp.zeros_like(velocity_window), velocity_window),
             velocity_count=jnp.where(command_changed, 0, velocity_count),
