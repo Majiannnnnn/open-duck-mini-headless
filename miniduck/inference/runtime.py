@@ -8,7 +8,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from miniduck.contract import PolicyContract, load_contract
-from miniduck.stepping import STEP_COMMAND, step_offset, step_targets
 
 
 FloatArray = NDArray[np.float32]
@@ -124,12 +123,8 @@ class TargetTick:
 class Runtime:
     """Assemble observations and commit a target after the caller sends it."""
 
-    def __init__(self, robot: dict, *, start_phase: int = 0):
+    def __init__(self, robot: dict):
         self.contract = load_contract(robot)
-        self.step_table = step_targets(robot) if "step_control" in self.contract.action else None
-        if type(start_phase) is not int or not 0 <= start_phase < self.contract.clock.phase_period_steps:
-            raise ValueError("Start phase outside gait cycle")
-        self.start_phase = start_phase
         size = self.contract.action_size
         self.home = _snapshot(_finite_array(robot["default_joint_positions_rad"], (size,), "home"))
         self.joint_limits = _snapshot(_finite_array(robot["joint_limits_rad"], (size, 2), "joint limits"))
@@ -178,15 +173,13 @@ class Runtime:
         """Build the next observation without changing committed control history."""
         base = self._state
         command = _finite_array(command, (3,), "command")
-        if self.step_table is not None and np.any(command) and not np.array_equal(command, STEP_COMMAND):
-            raise ValueError("In-place mode only accepts its binary enable signal or idle")
         yaw = float(_finite_array(yaw, (), "yaw"))
         axis = int(np.argmax(np.abs(command)))
         speed = command[axis]
         active = abs(speed) > self.contract.active_command_threshold
         mode = (axis + 1) * int(np.sign(speed)) if active else 0
         was_active = base.mode != 0
-        phase = (base.phase if was_active else self.start_phase) if active else 0
+        phase = base.phase if active and was_active else 0
         history = base.action_history if active == was_active else self._zero_history
         reference = base.reference_heading if mode == base.mode else yaw
         observation = pack_actor_numpy(
@@ -198,18 +191,13 @@ class Runtime:
         )
         return PreparedTick(_snapshot(observation), phase, mode, reference, history, base)
 
-    def _offset(self, prepared, bounded):
-        if self.step_table is None:
-            return self.contract.action["scale_rad"] * bounded
-        return step_offset(np, self.step_table, prepared.phase, bounded, prepared.mode != 0)
-
     def propose(self, prepared: PreparedTick, action) -> TargetTick:
         """Calculate a target to send, using zero action while stationary."""
         self._require_current(prepared)
         action = _finite_array(action, (self.contract.action_size,), "action")
         config = self.contract.action
         bounded = np.clip(action, *config["clip"]) if prepared.mode else np.zeros_like(action)
-        requested = self.home + self._offset(prepared, bounded)
+        requested = self.home + config["scale_rad"] * bounded
         last = prepared._base.last_sent
         delta = config["target_rate_rad_s"] * self.contract.clock.control_dt_s
         rate_limited = np.clip(requested, last - delta, last + delta)
@@ -230,3 +218,4 @@ class Runtime:
         with self._update:
             self._require_current(prepared)
             self._state = _RuntimeState(prepared.mode, phase, prepared.reference_heading, history, target_tick.sent)
+

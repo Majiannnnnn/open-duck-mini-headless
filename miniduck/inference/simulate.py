@@ -15,7 +15,6 @@ import numpy as np
 from miniduck.contract import read_json
 from miniduck.env.model import load_model
 from miniduck.env.scene import load_scene
-from miniduck.env.servo import ServoProfile
 from miniduck.inference.policy import load_policy_bundle
 from miniduck.inference.runtime import Runtime
 
@@ -85,16 +84,12 @@ def _recording(model, output: Path):
         os.link(video, output)
 
 
-def _sole_heights(data, scene):
+def _sole_height(data, scene) -> float:
     heights = []
     for geom, vertices in zip(scene.foot_geom_ids, scene.sole_vertices, strict=True):
         z_axis = data.geom_xmat[geom].reshape(3, 3)[2]
         heights.append(data.geom_xpos[geom, 2] + np.min(vertices @ z_axis))
-    return np.asarray(heights) - data.geom_xpos[scene.floor_geom_id, 2]
-
-
-def _sole_height(data, scene) -> float:
-    return float(_sole_heights(data, scene).min())
+    return float(min(heights) - data.geom_xpos[scene.floor_geom_id, 2])
 
 
 def _foot_contacts(data, scene) -> np.ndarray:
@@ -108,29 +103,8 @@ def _yaw(rotation) -> float:
     return math.atan2(rotation[1, 0], rotation[0, 0])
 
 
-def _tilt_start(model, data, scene, roll_deg, pitch_deg):
-    """Tilt around the initial heading axes, preserving lowest sole clearance."""
-    if not (roll_deg or pitch_deg):
-        return
-    before = _sole_height(data, scene)
-    yaw = _yaw(data.site_xmat[scene.imu_site_id].reshape(3, 3))
-    c, s = math.cos(yaw), math.sin(yaw)
-    for axis, degrees in (([c, s, 0.0], roll_deg), ([-s, c, 0.0], pitch_deg)):
-        delta = np.empty(4)
-        mujoco.mju_axisAngle2Quat(delta, np.array(axis), math.radians(degrees))
-        mujoco.mju_mulQuat(data.qpos[3:7], delta, data.qpos[3:7].copy())
-    mujoco.mj_forward(model, data)
-    data.qpos[2] += before - _sole_height(data, scene)
-    mujoco.mj_forward(model, data)
-    if abs(_sole_height(data, scene) - before) > 1e-8:
-        raise RuntimeError("Initial sole clearance changed")
-
-
-def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks, capture, *,
-             servo=None, tilt_deg=(0, 0), trace=None, stop_on_fall=False, observer=None, tilt_limit=None):
+def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks, capture):
     clock = runtime.contract.clock
-    angle = runtime.last_sent.astype(float)
-    velocity = np.zeros_like(angle)
     warmup_ticks = round(_WARMUP_SECONDS / clock.control_dt_s)
     stride = round((1.0 / _VIDEO_FPS) / clock.control_dt_s)
     no_command = np.zeros(3, dtype=np.float32)
@@ -140,7 +114,6 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
     motion_yaw = 0.0
     previous_yaw = 0.0
     yaw_change = 0.0
-    peak_yaw = 0.0
     fall_tick = None
     termination_reason = "duration_elapsed"
     invalid_physics = False
@@ -153,14 +126,10 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
         capture(data, write=False)
     for tick in range(warmup_ticks + motion_ticks):
         motion_tick = tick - warmup_ticks
-        if motion_tick == 0 and not invalid_physics:
-            _tilt_start(model, data, scene, *tilt_deg)
         rotation = data.site_xmat[scene.imu_site_id].reshape(3, 3)
         if motion_tick == 0 and not invalid_physics:
             origin = data.qpos[:2].copy()
             motion_yaw = previous_yaw = _yaw(rotation)
-            if observer is not None:
-                observer.start(data)
         if capture and motion_tick >= 0 and motion_tick % stride == 0:
             capture(None if invalid_physics else data)
             video_frames += 1
@@ -180,19 +149,12 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
         action = infer(prepared.observation) if prepared.mode else no_action
         target = runtime.propose(prepared, action)
         target_changes += int(np.any(target.sent != runtime.last_sent))
+        data.ctrl[indices.actuator_ids] = target.sent
         runtime.commit(target)
         commanded_ticks += int(prepared.mode != 0)
         physical_ticks += 1
         previous_time = data.time
-        if servo is None:
-            data.ctrl[indices.actuator_ids] = target.sent
-            mujoco.mj_step(model, data, nstep=clock.substeps)
-        else:
-            destination = target.sent.astype(float)
-            for _ in range(clock.substeps):
-                angle, velocity = servo.advance(np, angle, velocity, destination, clock.physics_dt_s)
-                data.ctrl[indices.actuator_ids] = angle
-                mujoco.mj_step(model, data)
+        mujoco.mj_step(model, data, nstep=clock.substeps)
         mujoco.mj_forward(model, data)
 
         finite = (
@@ -206,9 +168,7 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
             termination_reason = "invalid_physics"
             continue
         rotation = data.site_xmat[scene.imu_site_id].reshape(3, 3)
-        fallen = (rotation[2, 2] < _FALL_UPRIGHT_COSINE if tilt_limit is None else
-                  rotation[2, 2] < 0 or -rotation[2] @ scene.home_gravity < tilt_limit)
-        if fallen and fall_tick is None:
+        if rotation[2, 2] < _FALL_UPRIGHT_COSINE and fall_tick is None:
             fall_tick = tick + 1
             termination_reason = "fall"
         if origin is not None:
@@ -216,16 +176,6 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
             yaw = _yaw(rotation)
             yaw_change += math.remainder(yaw - previous_yaw, 2 * math.pi)
             previous_yaw = yaw
-            peak_yaw = max(peak_yaw, abs(yaw_change))
-            if observer is not None:
-                observer.sample(data, runtime, displacement, yaw_change, fallen)
-            if trace is not None:
-                c, s = math.cos(motion_yaw), math.sin(motion_yaw)
-                x, y = displacement
-                trace.append(((motion_tick + 1) * clock.control_dt_s, 100 * (c*x + s*y),
-                              100 * (-s*x + c*y), math.degrees(yaw_change), prepared.phase))
-        if stop_on_fall and fall_tick is not None:
-            break
 
     c = math.cos(motion_yaw)
     s = math.sin(motion_yaw)
@@ -248,22 +198,18 @@ def _rollout(model, data, indices, scene, runtime, infer, command, motion_ticks,
         "displacement_xy_m": displacement.tolist(),
         "displacement_forward_left_m": local_displacement,
         "yaw_change_rad": yaw_change,
-        "peak_abs_yaw_deg": math.degrees(peak_yaw),
         "video_frames": video_frames,
     }
 
 
 def run_simulation(
     project_root, policy_stem, *, command, duration, video_path=None, report_path=None,
-    servo_profile=None, start_phase=0,
 ) -> dict:
     """Run one fixed command after standing warmup and optionally record its MP4."""
     root = Path(project_root).resolve()
     robot = read_json(root / "configs/robot.json")
     task = read_json(root / "configs/task.json")
-    runtime = Runtime(robot, start_phase=start_phase)
-    profile = None if servo_profile is None else read_json(root / servo_profile)
-    servo = None if profile is None else ServoProfile(**profile)
+    runtime = Runtime(robot)
     command = np.asarray(command, dtype=np.float32)
     ranges = np.asarray(task["command"]["magnitude_range"], dtype=np.float32)
     if command.shape != (3,) or not np.isfinite(command).all():
@@ -297,11 +243,8 @@ def run_simulation(
     data.qpos[2] += task["reset"]["sole_clearance_m"] - _sole_height(data, scene)
     mujoco.mj_forward(model, data)
     with _recording(model, video) if video is not None else nullcontext() as capture:
-        result = _rollout(model, data, indices, scene, runtime, bundle.infer_onnx, command, motion_ticks, capture,
-                          servo=servo)
+        result = _rollout(model, data, indices, scene, runtime, bundle.infer_onnx, command, motion_ticks, capture)
     result.update({
-        "servo_profile": profile,
-        "start_phase": start_phase,
         "policy": str(policy_stem.with_name(policy_stem.name + ".onnx")),
         "policy_sha256": bundle.onnx_sha256,
         "command": command.tolist(),

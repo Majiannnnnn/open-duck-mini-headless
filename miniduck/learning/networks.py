@@ -1,7 +1,6 @@
 """Brax network factory for the V4 policy and value function."""
 
-from dataclasses import replace
-from functools import partial, wraps
+from functools import partial
 
 from miniduck.contract import PolicyContract
 
@@ -32,29 +31,3 @@ def make_network_factory(settings: dict):
     for key in ("policy_hidden_layer_sizes", "value_hidden_layer_sizes"):
         options[key] = tuple(options[key])
     return partial(make_ppo_networks, activation=jax.nn.silu, **options)
-
-
-def zero_residual_mean(factory, hidden_layers, action_size):
-    """Keep Brax's stochastic exploration, but start deterministic residuals at zero."""
-    import jax.numpy as jnp
-    from flax.core import unfreeze
-
-    @wraps(factory)
-    def build(*args, **kwargs):
-        networks = factory(*args, **kwargs)
-        actor = networks.policy_network
-
-        def init(key):
-            params = unfreeze(actor.init(key))
-            output = params["params"][f"hidden_{hidden_layers}"]
-            if output["bias"].shape != (2 * action_size,):
-                raise ValueError("Expected the tanh-normal mean and scale heads")
-            # First half is the mean, second half parameterizes the sampling scale.
-            for name in ("kernel", "bias"):
-                value = output[name]
-                output[name] = value.at[..., :action_size].set(jnp.zeros_like(value[..., :action_size]))
-            return params
-
-        return replace(networks, policy_network=replace(actor, init=init))
-
-    return build

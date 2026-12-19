@@ -2,39 +2,7 @@
 
 无头 MiniDuck 的强化学习与仿真项目。用 MuJoCo MJX 训练十个关节的步态策略，通过 Brax PPO 采样和更新，从保存点导出 ONNX，再用原生 MuJoCo 运行策略并录制视频。
 
-项目自行实现环境、观测、动作控制和奖励。原六方向任务参考 Rose 的 `directional_v4`。项目自带的冻结策略用于对照仿真和校验，训练从随机参数开始。已完成 CPU 冒烟测试和正式 GPU 训练，自训策略通过原生 MuJoCo 的六方向测试。
-
-## Team7 原地踏步
-
-当前 `train` 默认使用 [原地试训配置](configs/ppo_step.json)，自动启用 [舵机响应](configs/servo_team7.json)。原地任务以 60 个控制帧为一周期，学习对固定动作的小幅修正。六方向训练仍可用 `--config configs/ppo.json` 单独启动。
-
-在项目根目录使用以下命令检查代码与训练计划。已有的 CPU 环境可以运行自检。
-
-```bash
-JAX_PLATFORMS=cpu .venv/bin/python -m miniduck.env.step_checks
-.venv/bin/python -m miniduck.cli train --config configs/ppo_step.json --plan --output runs/step-plan
-```
-
-在 Linux 或 WSL 中使用独立的 CUDA 12 环境训练。先检查 GPU，流程测试完成后再启动试训。输出目录须未被占用。
-
-```bash
-uv venv --python 3.12 .venv-gpu
-uv pip install --python .venv-gpu/bin/python -r requirements.txt 'jax[cuda12]==0.9.2'
-uv pip check --python .venv-gpu/bin/python
-source .venv-gpu/bin/activate
-export XLA_PYTHON_CLIENT_PREALLOCATE=false
-python -c 'import jax; print(jax.devices()); assert jax.default_backend() == "gpu"'
-JAX_PLATFORMS=cuda python -u -m miniduck.cli train --smoke --output runs/step-smoke
-JAX_PLATFORMS=cuda python -u -m miniduck.cli train --config configs/ppo_step.json --output runs/step-pilot
-JAX_PLATFORMS=cpu python -u -m miniduck.step_review runs/step-pilot runs/step-review --extended
-```
-
-- 先跑 480 步流程测试。默认试训为 1,024 个环境、12,779,520 步，每轮在每个环境收集 120 帧，覆盖 50 帧静站和至少一个完整的交替周期。每 3,194,880 步保存一次。显存有限时，可复制该配置并等比例调低 `num_envs` 和 `batch_size`，保持 `num_minibatches=2`，用 `--plan` 核对预算。
-- `--step-variant residual` 从零均值修正开始，保留随机探索。`reward` 和 `mapped` 分别用原动作映射和分向缩放做对照。时钟、关节映射和符号在 [stepping.py](miniduck/stepping.py) 定义，换重、抬脚和漂移反馈见 [step_reward.py](miniduck/env/step_reward.py)。
-- 评估会导出每个检查点，逐一与固定参考动作比较。查看 `6s/comparison.csv` 和 `12s/comparison.csv` 里的持续交替组数、完整通过组数、跌倒以及偏航和漂移。`--video` 可选。原地指令的第一维是模式开关，输出依赖配套控制映射，仅用于仿真。
-- 参考动作搜索脚本在 [experiments/team7](experiments/team7)，独立于训练。若需复算，在项目根目录按顺序运行 `python experiments/team7/search.py wave60 60 145 60 2 15`、`python experiments/team7/refine.py`、`python experiments/team7/stabilize.py`。本机需要 GCC 和 OpenMP，搜索结果位于 `runs/`，重跑会覆盖同名候选。旧策略对照可用 `python -m miniduck.inference.servo_study --policy-stem 路径前缀 --output 新目录`。
-
-以下为原六方向任务的记录与用法。
+项目自行实现环境、观测、动作控制和奖励。默认任务参考 Rose 的 `directional_v4`。项目自带的冻结策略用于对照仿真和校验，训练从随机参数开始。已完成 CPU 冒烟测试和正式 GPU 训练，自训策略通过原生 MuJoCo 的六方向测试。
 
 ## Simulation Results
 
@@ -95,7 +63,7 @@ MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 \
 先查看正式训练计划。`--plan` 只打印解析后的配置。
 
 ```bash
-.venv/bin/python -m miniduck.cli train --config configs/ppo.json --plan --output runs/v4-plan
+.venv/bin/python -m miniduck.cli train --plan --output runs/v4-plan
 ```
 
 再用 CPU 运行 160 条环境转移的冒烟测试。`run_dir` 必须是尚未创建的目录，重复执行时换个名字。
@@ -103,7 +71,7 @@ MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 \
 ```bash
 run_dir=runs/ppo-smoke-local
 JAX_PLATFORMS=cpu .venv/bin/python -m miniduck.cli train \
-  --config configs/ppo.json --smoke --output "$run_dir"
+  --smoke --output "$run_dir"
 
 JAX_PLATFORMS=cpu OPENBLAS_NUM_THREADS=1 .venv/bin/python -m miniduck.cli export \
   "$run_dir/checkpoints/000000000160" "$run_dir/export/actor.onnx"
@@ -176,7 +144,7 @@ print(state.obs["state"].shape, state.obs["privileged_state"].shape)
 - **终止和重置**。`step` 返回本次转移。`step_and_reset` 返回 `(transition, next_state)`，终止帧和指标保存在 `transition`，下一次控制读取 `next_state`。跌倒、非有限状态和时间截断各有标记，重置后保留课龄和该环境的摩擦样本。
 - **观测与控制**。Critic 前 75 维与 actor 相同。参考步态库形状为 `180 × 40 × 40`，`32:34` 是左、右脚接触切片。Actor 使用当前控制相位，活动参考帧查表使用 +15 帧偏移。观测的目标历史记录限速限位后的 `sent`，MJX 使用延迟队列输出的 `applied`。NumPy 运行时按 `prepare → infer → propose → commit` 顺序工作，目标成功发送后提交历史和相位。
 - **奖励排查**。V4 奖励在 [rewards.py](miniduck/env/rewards.py)。`reward_raw/<name>` 记录分项原值，`reward_contribution/<name>` 记录乘权重和控制步长后的带符号贡献。贡献求和后裁剪到 `[-10000, 10000]` 得到该步奖励。
-- **可选课程**。用 `DuckEnv(curriculum=True)` 或 `train --config configs/ppo.json --curriculum` 开启，也可传入配置路径。课龄按每个环境的控制步递增，跨回合保留。默认课程的命令幅度从 70% 增至全幅，扰动按课龄加强，姿态引导权重为零。物理参数可现采样，也可从扰动库按整组抽样。纯 V4 基准使用干净传感器、零动作延迟和 `0.5–1.1` 的地面摩擦。
+- **可选课程**。用 `DuckEnv(curriculum=True)` 或 `train --curriculum` 开启，也可传入配置路径。课龄按每个环境的控制步递增，跨回合保留。默认课程的命令幅度从 70% 增至全幅，扰动按课龄加强，姿态引导权重为零。物理参数可现采样，也可从扰动库按整组抽样。纯 V4 基准使用干净传感器、零动作延迟和 `0.5–1.1` 的地面摩擦。
 
 ## 资产和版本管理
 
