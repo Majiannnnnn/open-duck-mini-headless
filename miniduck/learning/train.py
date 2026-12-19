@@ -8,7 +8,7 @@ from pathlib import Path
 from miniduck.contract import load_contract, read_json
 from miniduck.env.servo import ServoProfile
 from miniduck.learning.networks import validate_network
-from miniduck.stepping import VARIANTS, step_robot, validate_step_task
+from miniduck.stepping import VARIANTS, step_robot
 
 
 def add_training_arguments(parser: ArgumentParser) -> None:
@@ -68,8 +68,7 @@ def resolve_plan(root: Path, args: Namespace) -> tuple[dict, dict]:
     variant = getattr(args, "step_variant", None)
     if "step_task" in settings:
         if args.curriculum is not None:
-            raise ValueError("Fixed-cadence training does not use the V4 curriculum")
-        validate_step_task(task)
+            raise ValueError("In-place training uses a fixed mode and no V4 curriculum")
         if variant:
             task["step_control"]["variant"] = variant
         robot = step_robot(robot, task["step_control"])

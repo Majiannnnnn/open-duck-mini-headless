@@ -92,12 +92,8 @@ def _float_array(value, shape: tuple[int, ...], label: str) -> Float32Array:
 def _validate_metadata(metadata: dict, robot: dict, contract: PolicyContract) -> None:
     units = _V4_ACTOR_UNITS.copy()
     control = contract.action.get("step_control")
-    if control and "forward_m_s" not in control:
+    if control:
         units["command_xyz_yaw"] = "1"
-    if control and "forward_m_s" in control:
-        speed = control["forward_m_s"]
-        if metadata.get("command_ranges") != {"x": [speed, speed], "y": [0, 0], "yaw": [0, 0]}:
-            raise ValueError("Unexpected forward speed metadata")
     if {field.name: field.unit for field in contract.actor_fields} != units:
         raise ValueError("Robot actor units do not match the source schema")
     expected = {

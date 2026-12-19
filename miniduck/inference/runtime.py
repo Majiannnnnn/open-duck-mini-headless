@@ -8,7 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from miniduck.contract import PolicyContract, load_contract
-from miniduck.stepping import step_command, step_offset, step_targets
+from miniduck.stepping import STEP_COMMAND, step_offset, step_targets
 
 
 FloatArray = NDArray[np.float32]
@@ -178,10 +178,8 @@ class Runtime:
         """Build the next observation without changing committed control history."""
         base = self._state
         command = _finite_array(command, (3,), "command")
-        if self.step_table is not None and np.any(command):
-            expected = step_command(self.contract.action["step_control"])
-            if not np.array_equal(np.asarray(command, np.float32), np.asarray(expected, np.float32)):
-                raise ValueError(f"Fixed-cadence policy only accepts {expected} or idle")
+        if self.step_table is not None and np.any(command) and not np.array_equal(command, STEP_COMMAND):
+            raise ValueError("In-place mode only accepts its binary enable signal or idle")
         yaw = float(_finite_array(yaw, (), "yaw"))
         axis = int(np.argmax(np.abs(command)))
         speed = command[axis]

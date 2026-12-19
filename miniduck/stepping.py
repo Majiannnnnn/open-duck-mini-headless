@@ -1,4 +1,4 @@
-"""Fixed-cadence protocols. Share target mappings between MJX and native replay."""
+"""In-place protocol. Keep one target mapping for MJX training and native replay."""
 
 from copy import deepcopy
 
@@ -11,9 +11,6 @@ STEP_COMMAND = (1., 0., 0.)  # Binary mode flag, never interpreted as a velocity
 VARIANTS = ("reward", "mapped", "residual")
 SCHEMA = "team7_in_place_v1"
 BALANCE = "team7_balance_v1"
-FORWARD = "team7_slow_forward_v1"
-STEADY = "team7_steady_v1"
-FORWARD_SPEED = .02
 MAX_YAW_DEG = 15.
 MAX_ROOT_M = .08
 MAX_MIDFOOT_M = .05
@@ -24,8 +21,7 @@ MIN_FRAMES = 3
 
 def review_task(root, baseline):
     """Resolve only known tasks. Never use a file path supplied by an actor."""
-    names = {SCHEMA: "step.json", BALANCE: "step_balance.json", FORWARD: "step_forward.json",
-             STEADY: "step_steady.json"}
+    names = {SCHEMA: "step.json", BALANCE: "step_balance.json"}
     if baseline not in names:
         raise ValueError(f"Unknown step task: {baseline!r}")
     task = read_json(root / "configs" / names[baseline])
@@ -34,53 +30,24 @@ def review_task(root, baseline):
     return task
 
 
-def step_command(control):
-    if "forward_m_s" in control:
-        return (control["forward_m_s"], 0., 0.)
-    return STEP_COMMAND
-
-
-def validate_step_task(task):
-    control = task["step_control"]
-    forward = "forward_m_s" in control
-    if forward != (task["baseline"] == FORWARD):
-        raise ValueError("Mismatched stepping task and command type")
-    command = task["command"]
-    expected = [[v, v] for v in step_command(control)]
-    units = ["m/s", "m/s", "rad/s"] if forward else ["1"] * 3
-    if command["magnitude_range"] != expected or command["unit"] != units:
-        raise ValueError("Unexpected command magnitude or unit for fixed-cadence policy")
-
-
-def travel_xy(xp, speed, heading, elapsed_s):
-    """World displacement of the target at the initial heading, after warmup."""
-    return speed * elapsed_s * xp.stack((xp.cos(heading), xp.sin(heading)))
-
-
 def step_robot(robot, control):
     """Derive an incompatible policy contract without altering the plant."""
     robot = deepcopy(robot)
     validate_control(control)
     period = control["period_steps"]
     robot["clock"].update(phase_period_steps=period, phase_period_s=period * .02)
-    forward = "forward_m_s" in control
-    robot["policy"]["source_schema"] = FORWARD if forward else SCHEMA
+    robot["policy"]["source_schema"] = SCHEMA
     robot["policy"]["action"]["step_control"] = deepcopy(control)
     for field in robot["policy"]["actor_fields"]:
-        if field["name"] == "command_xyz_yaw" and not forward:
+        if field["name"] == "command_xyz_yaw":
             field.update(unit="1", meaning="In-place enable, zero, zero. All zeros while standing.")
     for field in robot["policy"]["critic_extra_fields"]:
         if field["name"] == "reference_frame":
-            field["meaning"] = (
-                "Critic only. Root and midfoot XY tracking errors in heading coordinates (m), then 36 zeros."
-                if forward else "In-place critic only. Root and midfoot XY drift in heading coordinates (m), then 36 zeros."
-            )
+            field["meaning"] = "In-place critic only. Root and midfoot XY drift in heading coordinates (m), then 36 zeros."
     return robot
 
 
 def validate_control(control):
-    if "forward_m_s" in control and (control["forward_m_s"] != FORWARD_SPEED or control["variant"] != "residual"):
-        raise ValueError("The forward pilot supports only residual control at 0.02 m/s")
     if control["period_steps"] != 60 or control["variant"] not in VARIANTS:
         raise ValueError("Expected a 60-tick Team7 step variant")
     params = np.asarray(control["coefficients"], dtype=float)
