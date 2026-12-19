@@ -15,7 +15,7 @@ JAX_PLATFORMS=cpu .venv/bin/python -m miniduck.env.step_checks
 .venv/bin/python -m miniduck.cli train --config configs/ppo_step.json --plan --output runs/step-plan
 ```
 
-在 Linux 或 WSL 中使用独立的 CUDA 12 环境训练。先检查 GPU，流程测试完成后再启动试训。训练使用 CUDA 作为默认后端，同时保留 CPU 供 Brax 的指标回调使用。输出目录须未被占用。
+在 Linux 或 WSL 中使用独立的 CUDA 12 环境训练。先检查 GPU，流程测试完成后再启动试训。输出目录须未被占用。
 
 ```bash
 uv venv --python 3.12 .venv-gpu
@@ -24,8 +24,8 @@ uv pip check --python .venv-gpu/bin/python
 source .venv-gpu/bin/activate
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 python -c 'import jax; print(jax.devices()); assert jax.default_backend() == "gpu"'
-JAX_PLATFORMS=cuda,cpu python -u -m miniduck.cli train --smoke --output runs/step-smoke
-JAX_PLATFORMS=cuda,cpu python -u -m miniduck.cli train --config configs/ppo_step.json --output runs/step-pilot
+JAX_PLATFORMS=cuda python -u -m miniduck.cli train --smoke --output runs/step-smoke
+JAX_PLATFORMS=cuda python -u -m miniduck.cli train --config configs/ppo_step.json --output runs/step-pilot
 JAX_PLATFORMS=cpu python -u -m miniduck.step_review runs/step-pilot runs/step-review --extended
 ```
 
