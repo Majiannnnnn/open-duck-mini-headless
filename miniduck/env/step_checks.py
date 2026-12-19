@@ -9,14 +9,12 @@ import numpy as np
 
 from miniduck.contract import read_json
 from miniduck.env.env import DuckEnv
-from miniduck.env.step_reward import stability_margin, support_scores, update_events
+from miniduck.env.step_reward import support_scores, update_events
 from miniduck.inference.runtime import Runtime
 from miniduck.inference.step_study import events
 from miniduck.learning.train import add_training_arguments, resolve_plan
 from miniduck.learning.networks import make_network_factory, zero_residual_mean
-from miniduck.stepping import (
-    BALANCE, SCHEMA, STEP_COMMAND, VARIANTS, review_task, step_offset, step_robot, step_targets, swing_windows,
-)
+from miniduck.stepping import STEP_COMMAND, VARIANTS, step_offset, step_robot, step_targets, swing_windows
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -75,27 +73,6 @@ def check_plans():
                 np.testing.assert_allclose(delta[-1,3],high[3] - joints[3] - .01,atol=1e-6)
         np.testing.assert_array_equal(step_offset(np,table,15,np.ones(10),False),np.zeros(10))
     print("PASS all plans and target ranges. Monotonic knee mapping and unchanged non-knee scales.")
-
-
-def check_balance():
-    parser = argparse.ArgumentParser()
-    add_training_arguments(parser)
-    plan, robot = resolve_plan(ROOT, parser.parse_args([
-        "--config", "configs/ppo_step_balance.json", "--output", "runs/plan",
-    ]))
-    assert plan["expected_checkpoint_steps"] == [1597440, 3194880]
-    assert plan["task"]["step_control"] == review_task(ROOT, BALANCE)["step_control"]
-    assert plan["task"]["reward"]["weights"]["stability_margin"] < 0
-    original = step_robot(read_json(ROOT/"configs/robot.json"), review_task(ROOT, SCHEMA)["step_control"])
-    table = step_targets(robot)
-    np.testing.assert_array_equal(table[0], step_targets(original)[0])
-    assert np.all((table[1:] > 0) & (table[1:] <= .005))
-    for ratio, expected in [(0., 0.), (.8, 0.), (.9, .17 / .36), (1., 1.), (2., 1.)]:
-        for axis in np.eye(3):
-            r, m, angle = axis * ratio * [.08, .05, np.deg2rad(15)]
-            for sign in (-1, 1):
-                np.testing.assert_allclose(stability_margin(r*r, m*m, angle*sign), expected, atol=1e-6)
-    print("PASS balance plan, unchanged reference and symmetric stability costs")
 
 
 def check_initial_policy():
@@ -159,6 +136,5 @@ def check_rollout():
 if __name__ == "__main__":
     check_scores()
     check_plans()
-    check_balance()
     check_initial_policy()
     check_rollout()

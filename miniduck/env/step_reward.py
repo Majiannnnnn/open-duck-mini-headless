@@ -3,16 +3,7 @@
 import jax.numpy as jnp
 
 from miniduck.env.rewards import _roll_cost, _wrapped
-from miniduck.stepping import (
-    MAX_MIDFOOT_M, MAX_ROOT_M, MAX_YAW_DEG, MIN_FRAMES, MIN_HEIGHT, MIN_SUPPORT, swing_windows,
-)
-
-
-def stability_margin(root_sq, midfoot_sq, heading):
-    """Per-axis cost starts at 80% of the limit and reaches one at the limit."""
-    ratios_sq = jnp.stack((root_sq / MAX_ROOT_M**2, midfoot_sq / MAX_MIDFOOT_M**2,
-                           (heading / jnp.deg2rad(MAX_YAW_DEG))**2))
-    return jnp.sum(jnp.clip((ratios_sq - .8**2) / (1 - .8**2), 0., 1.))
+from miniduck.stepping import MIN_FRAMES, MIN_HEIGHT, MIN_SUPPORT, swing_windows
 
 
 def support_scores(contact, loads, weight, height, target_height):
@@ -40,8 +31,7 @@ def update_events(run, previous_side, valid):
 
 
 def step_feedback(task, active, phase, period, contact, loads, weight, height, target_height,
-                  xy, midfoot, yaw, gravity, home_gravity, gyro, foot_speed, action, sent, upper, fallen,
-                  *, use_margin=False):
+                  xy, midfoot, yaw, gravity, home_gravity, gyro, foot_speed, action, sent, upper, fallen):
     transfer, swing = swing_windows(jnp, phase, period)
     shift, unload, clearance, lift, light, ground = support_scores(
         contact, loads, weight, height, target_height,
@@ -53,8 +43,6 @@ def step_feedback(task, active, phase, period, contact, loads, weight, height, t
     change = action - task.action_history[0]
     accel = change - task.action_history[0] + task.action_history[1]
     midfoot_sq = jnp.sum((midfoot - task.midfoot_origin)**2)
-    root_sq = jnp.sum((xy - task.command_origin_xy)**2)
-    heading = _wrapped(yaw - task.reference_heading)
     terms = {
         "alive": jnp.float32(1.),
         "weight_transfer": jnp.dot(transfer, shift),
@@ -63,15 +51,13 @@ def step_feedback(task, active, phase, period, contact, loads, weight, height, t
         "alternation": alternate.astype(jnp.float32),
         "wrong_side": jnp.dot(1 - swing, clearance),
         "stance_slip": jnp.minimum(slip / .05, 2.),
-        "drift": jnp.minimum(root_sq / .05**2, 4.),
-        "midfoot_drift": jnp.minimum(midfoot_sq / MAX_MIDFOOT_M**2, 4.),
-        "heading_error": jnp.minimum((heading / jnp.deg2rad(MAX_YAW_DEG))**2, 4.),
+        "drift": jnp.minimum(jnp.sum((xy - task.command_origin_xy)**2) / .05**2, 4.),
+        "midfoot_drift": jnp.minimum(midfoot_sq / .05**2, 4.),
+        "heading_error": jnp.minimum((_wrapped(yaw - task.reference_heading) / jnp.deg2rad(15.))**2, 4.),
         "action_rate": jnp.mean(change**2),
         "action_acceleration": jnp.mean(accel**2),
         "roll_stability": _roll_cost(gravity, home_gravity, gyro),
     }
-    if use_margin:
-        terms["stability_margin"] = stability_margin(root_sq, midfoot_sq, heading)
     terms = {name: jnp.where(valid, value, 0.) for name, value in terms.items()}
     terms["fall"] = fallen.astype(jnp.float32)
     values = {
@@ -79,7 +65,7 @@ def step_feedback(task, active, phase, period, contact, loads, weight, height, t
         "single_support_steps": jnp.sum(contact) == 1,
         "double_support_steps": jnp.all(contact),
         "alternations": alternate,
-        "midfoot_over_5cm_steps": midfoot_sq > MAX_MIDFOOT_M**2,
+        "midfoot_over_5cm_steps": midfoot_sq > .05**2,
         "expected_swing_steps": jnp.any(swing > 0),
         "on_phase_lift_steps": jnp.any(lift & (swing > 0)),
         "on_phase_unload_steps": jnp.any(light & (swing > 0)),

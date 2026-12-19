@@ -455,7 +455,6 @@ class DuckEnv:
                 task, active, reward_phase, self.clock.phase_period_steps, contact, loads, weight, height,
                 self.swing_height, data.qpos[:2], jnp.mean(feet_xy, axis=0), yaw, gravity, self.scene.home_gravity,
                 data.sensordata[self.scene.gyro_indices], foot_speed, bounded, sent, self.joint_limits[:, 1], fallen,
-                use_margin="stability_margin" in self.reward_weights,
             )
             velocity_window, velocity_count = task.velocity_window, task.velocity_count
         else:
